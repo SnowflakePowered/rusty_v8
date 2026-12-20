@@ -104,7 +104,18 @@ jobs:
         env:
           SCCACHE_DIR: ${{ github.workspace }}/target/sccache
           SCCACHE_IDLE_TIMEOUT: 0
-        run: cargo build -vv --locked --release --lib --target ${{ matrix.target }}
+        run: |
+          set -o pipefail
+          cargo build -vv --locked --release --lib --target ${{ matrix.target }} 2>&1 | tee build.log
+
+      # Surface the tail of the build log as an annotation, which is readable
+      # through the public checks API without downloading the full log.
+      - name: Annotate build failure
+        if: failure()
+        run: |
+          grep -n -i -E "error|panicked|failed" build.log | tail -60 > err.txt || true
+          tail -120 build.log >> err.txt
+          python3 -c "import sys;d=open('err.txt',errors='replace').read()[-60000:];print('::error title=build log tail::'+d.replace('%','%25').replace('\r','').replace('\n','%0A'))"
 
       - name: Disk usage
         if: always()

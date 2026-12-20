@@ -537,6 +537,14 @@ fn build_v8(is_asan: bool) {
         fs::rename("./third_party/android-ndk-r26c", "./third_party/android_ndk").unwrap();
         fs::remove_file("./third_party/android-ndk-r26c-linux.zip").unwrap();
       }
+    // Chromium's build/config/android/config.gni hardcodes
+    // android_ndk_root = "//third_party/android_toolchain/ndk".
+    let ndk_link = Path::new("./third_party/android_toolchain/ndk");
+    if !ndk_link.exists() {
+      fs::create_dir_all("./third_party/android_toolchain").unwrap();
+      #[cfg(unix)]
+      std::os::unix::fs::symlink("../android_ndk", ndk_link).unwrap();
+    }
     static CHROMIUM_URI: &str = "https://chromium.googlesource.com";
     maybe_clone_repo(
       "./third_party/android_platform",
