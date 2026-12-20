@@ -1,0 +1,138 @@
+# Builds the rusty_v8 static library for Android from source and publishes it
+# in the same layout as upstream's ci.yml (librusty_v8_release_<target>.a.gz +
+# src_binding_release_<target>.rs), so consumers can use RUSTY_V8_ARCHIVE /
+# RUSTY_V8_SRC_BINDING_PATH or RUSTY_V8_MIRROR.
+name: android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["android-*"]
+    tags: ["v*-android"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: release ${{ matrix.target }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android]
+
+    env:
+      V8_FROM_SOURCE: 1
+      LIB_NAME: librusty_v8
+      LIB_EXT: a
+      # Pushes to the branch publish to a fixed tag; pushes of a tag publish
+      # to that tag.
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v150.4.0-android' }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/local/.ghcup /usr/share/swift
+          df -h /
+
+      - name: Configure git
+        run: git config --global core.symlinks true
+
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install rust
+        uses: dsherret/rust-toolchain-file@v1
+
+      - name: Install Android rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install python
+        uses: actions/setup-python@v5
+        with:
+          python-version: 3.11.x
+          architecture: x64
+
+      - name: Write git_submodule_status.txt
+        run: git submodule status --recursive > git_submodule_status.txt
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |-
+            target/sccache
+            target/*/.*
+            target/*/build
+            target/*/deps
+          key: android1-${{ matrix.target }}-release-${{ hashFiles('Cargo.lock', 'build.rs', 'git_submodule_status.txt') }}
+          restore-keys: android1-${{ matrix.target }}-release-
+
+      - name: Install and start sccache
+        env:
+          SCCACHE_DIR: ${{ github.workspace }}/target/sccache
+          SCCACHE_CACHE_SIZE: 2G
+          SCCACHE_IDLE_TIMEOUT: 0
+        run: |
+          version=v0.8.2
+          basename=sccache-$version-x86_64-unknown-linux-musl
+          cd ~
+          curl -fLO https://github.com/mozilla/sccache/releases/download/$version/$basename.tar.gz
+          tar -xzf $basename.tar.gz
+          $basename/sccache --start-server
+          echo "$(pwd)/$basename" >> $GITHUB_PATH
+
+      # libclang 19 for bindgen (src_binding.rs). V8 itself is compiled with
+      # Chromium's clang, which build.rs downloads.
+      - name: Install Clang
+        run: |
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" | sudo dd of=/etc/apt/sources.list.d/llvm-toolchain-jammy-19.list
+          curl https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo dd of=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg
+          sudo apt-get update
+          sudo apt-get -qq remove 'clang-*'
+          sudo apt-get install lld-19 clang-19 libclang-19-dev -y
+          echo "LIBCLANG_PATH=/usr/lib/llvm-19/lib" >> $GITHUB_ENV
+
+      - name: Build
+        env:
+          SCCACHE_DIR: ${{ github.workspace }}/target/sccache
+          SCCACHE_IDLE_TIMEOUT: 0
+        run: cargo build -vv --locked --release --lib --target ${{ matrix.target }}
+
+      - name: Disk usage
+        if: always()
+        run: |
+          df -h /
+          sccache --show-stats || true
+
+      - name: Prepare binary publish
+        run: |
+          gzip -9c target/${{ matrix.target }}/release/gn_out/obj/${{ env.LIB_NAME }}.${{ env.LIB_EXT }} > target/${{ env.LIB_NAME }}_release_${{ matrix.target }}.${{ env.LIB_EXT }}.gz
+          cp target/${{ matrix.target }}/release/gn_out/src_binding.rs target/src_binding_release_${{ matrix.target }}.rs
+          ls -l target/*.gz target/src_binding_*.rs
+
+      - name: Upload CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusty_v8_release_${{ matrix.target }}
+          path: |
+            target/${{ env.LIB_NAME }}_release_${{ matrix.target }}.${{ env.LIB_EXT }}.gz
+            target/src_binding_release_${{ matrix.target }}.rs
+
+      - name: Binary publish
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          files: |
+            target/${{ env.LIB_NAME }}_release_${{ matrix.target }}.${{ env.LIB_EXT }}.gz
+            target/src_binding_release_${{ matrix.target }}.rs

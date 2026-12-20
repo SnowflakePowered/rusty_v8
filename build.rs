@@ -197,7 +197,7 @@ fn build_binding() {
     let sdk_path = String::from_utf8(output.stdout).unwrap();
     clang_args.push("-isysroot".to_string());
     clang_args.push(sdk_path.trim().to_string());
-  } else if target_os == "linux" {
+  } else if target_os == "linux" || target_os == "android" {
     // Add clang resource directory for builtin headers (stddef.h, etc)
     if let Ok(libclang_path) = env::var("LIBCLANG_PATH") {
       let clang_dir = PathBuf::from(&libclang_path)
@@ -221,6 +221,14 @@ fn build_binding() {
       && let Ok(sysroot) = env::var("RUSTY_V8_MUSL_SYSROOT")
     {
       clang_args.push(format!("--sysroot={sysroot}"));
+    }
+    // Android: parse the V8 headers against the NDK sysroot that the GN
+    // build downloads into third_party/android_ndk (see build_v8).
+    if target_os == "android" {
+      clang_args.push(
+        "--sysroot=third_party/android_ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          .to_string(),
+      );
     }
   } else if target_os == "ios" {
     // iOS: point bindgen at the iOS (device) or iOS-simulator SDK and set the
