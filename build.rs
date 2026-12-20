@@ -545,6 +545,17 @@ fn build_v8(is_asan: bool) {
       #[cfg(unix)]
       std::os::unix::fs::symlink("../android_ndk", ndk_link).unwrap();
     }
+    // In Chromium, gclient writes android_ndk_version into gclient_args.gni;
+    // our build/ ships that file empty.
+    let gclient_args = Path::new("./build/config/gclient_args.gni");
+    let contents = fs::read_to_string(gclient_args).unwrap_or_default();
+    if !contents.contains("android_ndk_version") {
+      fs::write(
+        gclient_args,
+        format!("{contents}android_ndk_version = \"r26c\"\n"),
+      )
+      .unwrap();
+    }
     static CHROMIUM_URI: &str = "https://chromium.googlesource.com";
     maybe_clone_repo(
       "./third_party/android_platform",
