@@ -235,7 +235,7 @@ fn build_binding() {
     let sdk_path = String::from_utf8(output.stdout).unwrap();
     clang_args.push("-isysroot".to_string());
     clang_args.push(sdk_path.trim().to_string());
-  } else if target_os == "linux" {
+  } else if target_os == "linux" || target_os == "android" {
     // Add clang resource directory for builtin headers (stddef.h, etc)
     let resource_dir = env::var("RUSTY_V8_BINDGEN_RESOURCE_DIR").ok();
     if resource_dir.is_none()
@@ -265,6 +265,14 @@ fn build_binding() {
       musl_sysroot.as_deref(),
       glibc_prefix.as_deref(),
     ));
+    // Android: parse the V8 headers against the NDK sysroot that build_v8
+    // sets up under third_party/android_ndk.
+    if target_os == "android" {
+      clang_args.push(
+        "--sysroot=third_party/android_ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          .to_string(),
+      );
+    }
   } else if target_os == "windows" {
     // libclang otherwise discovers the runner's system Clang resource
     // directory, which may not match the pinned Chromium libclang.
@@ -511,7 +519,7 @@ fn build_v8(is_asan: bool) {
   // and the `features` config, switching V8 to the shared-library-safe TLS
   // path (local-dynamic model + out-of-line accessor) uniformly across V8's
   // own sources and rusty_v8's bindings.
-  if target_os == "linux"
+  if (target_os == "linux" || target_os == "android")
     && !gn_args_env.contains("v8_monolithic_for_shared_library")
   {
     gn_args.push("v8_monolithic_for_shared_library=true".to_string());
@@ -614,15 +622,26 @@ fn build_v8(is_asan: bool) {
     } else {
       "unknown"
     };
-    if target_arch == "x86_64" {
-      maybe_install_sysroot("amd64");
-    }
+    // The host-side build tools (torque, mksnapshot, ...) are built for
+    // linux x64 against the amd64 sysroot, whatever the Android target arch.
+    maybe_install_sysroot("amd64");
     gn_args.push(format!(r#"v8_target_cpu="{arch}""#).to_string());
     gn_args.push(format!(r#"target_cpu="{arch}""#).to_string());
     gn_args.push(r#"target_os="android""#.to_string());
     gn_args.push("treat_warnings_as_errors=false".to_string());
     gn_args.push("use_sysroot=true".to_string());
 
+    // RUSTY_V8_ANDROID_NDK points at an installed NDK to build against
+    // instead of downloading r26c, e.g. to match the NDK whose libc++ the
+    // consumer links when use_custom_libcxx is off.
+    println!("cargo:rerun-if-env-changed=RUSTY_V8_ANDROID_NDK");
+    println!("cargo:rerun-if-env-changed=RUSTY_V8_ANDROID_NDK_VERSION");
+    if let Ok(ndk) = env::var("RUSTY_V8_ANDROID_NDK")
+      && !Path::new("./third_party/android_ndk").exists()
+    {
+      #[cfg(unix)]
+      std::os::unix::fs::symlink(&ndk, "./third_party/android_ndk").unwrap();
+    }
     // NDK 23 and above removes libgcc entirely.
     // https://github.com/rust-lang/rust/pull/85806
     if !Path::new("./third_party/android_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++").exists() {
@@ -646,6 +665,27 @@ fn build_v8(is_asan: bool) {
         fs::rename("./third_party/android-ndk-r26c", "./third_party/android_ndk").unwrap();
         fs::remove_file("./third_party/android-ndk-r26c-linux.zip").unwrap();
       }
+    // Chromium's build/config/android/config.gni hardcodes
+    // android_ndk_root = "//third_party/android_toolchain/ndk".
+    let ndk_link = Path::new("./third_party/android_toolchain/ndk");
+    if !ndk_link.exists() {
+      fs::create_dir_all("./third_party/android_toolchain").unwrap();
+      #[cfg(unix)]
+      std::os::unix::fs::symlink("../android_ndk", ndk_link).unwrap();
+    }
+    // In Chromium, gclient writes android_ndk_version into gclient_args.gni;
+    // our build/ ships that file empty.
+    let ndk_version = env::var("RUSTY_V8_ANDROID_NDK_VERSION")
+      .unwrap_or_else(|_| "r26c".to_string());
+    let gclient_args = Path::new("./build/config/gclient_args.gni");
+    let contents = fs::read_to_string(gclient_args).unwrap_or_default();
+    if !contents.contains("android_ndk_version") {
+      fs::write(
+        gclient_args,
+        format!("{contents}android_ndk_version = \"{ndk_version}\"\n"),
+      )
+      .unwrap();
+    }
     static CHROMIUM_URI: &str = "https://chromium.googlesource.com";
     maybe_clone_repo(
       "./third_party/android_platform",
