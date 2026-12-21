@@ -272,6 +272,11 @@ fn build_binding() {
         "--sysroot=third_party/android_ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           .to_string(),
       );
+      // Newer NDK headers reject unversioned triples such as
+      // aarch64-linux-android; use the API level Chromium's android config
+      // builds V8 for (default_min_sdk_version).
+      let target = env::var("TARGET").unwrap();
+      clang_args.push(format!("--target={target}29"));
     }
   } else if target_os == "windows" {
     // libclang otherwise discovers the runner's system Clang resource

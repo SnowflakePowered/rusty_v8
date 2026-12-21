@@ -46,7 +46,19 @@ jobs:
       LIB_EXT: a
 
     steps:
+      # A variant whose release already has its assets is not rebuilt, so a
+      # push that fixes one variant does not replace the other's published
+      # binaries. Delete the release assets to force a rebuild.
+      - name: Check existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh release view "${{ matrix.release_tag }}" --repo "${{ github.repository }}" --json assets --jq '.assets | length' 2>/dev/null || echo 0)
+          echo "${{ matrix.release_tag }} has $n assets"
+          if [ "$n" -ge 2 ]; then echo "SKIP_BUILD=true" >> $GITHUB_ENV; fi
+
       - name: Free disk space
+        if: env.SKIP_BUILD != 'true'
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -55,31 +67,37 @@ jobs:
           df -h /
 
       - name: Configure git
+        if: env.SKIP_BUILD != 'true'
         run: git config --global core.symlinks true
 
       - name: Clone repository
+        if: env.SKIP_BUILD != 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
       - name: Clone submodules
+        if: env.SKIP_BUILD != 'true'
         shell: bash
         run: ./tools/clone_submodules.sh
 
       - name: Install rust
+        if: env.SKIP_BUILD != 'true'
         uses: dsherret/rust-toolchain-file@v1
 
       - name: Install Android rust target
+        if: env.SKIP_BUILD != 'true'
         run: rustup target add ${{ matrix.target }}
 
       - name: Install python
+        if: env.SKIP_BUILD != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: 3.11.x
           architecture: x64
 
       - name: Install NDK
-        if: matrix.ndk_url
+        if: env.SKIP_BUILD != 'true' && matrix.ndk_url
         run: |
           curl -fsSL -o /tmp/ndk.zip "${{ matrix.ndk_url }}"
           unzip -q -d "$HOME" /tmp/ndk.zip
@@ -90,20 +108,21 @@ jobs:
           echo "RUSTY_V8_ANDROID_NDK_VERSION=${{ matrix.ndk_version }}" >> $GITHUB_ENV
 
       - name: Write git_submodule_status.txt
+        if: env.SKIP_BUILD != 'true'
         run: git submodule status --recursive > git_submodule_status.txt
 
-      - name: Cache
-        uses: actions/cache@v4
+      # Restore/save separately so the sccache cache is kept even when the
+      # build fails late (e.g. in bindgen after V8 compiled).
+      - name: Restore sccache cache
+        if: env.SKIP_BUILD != 'true'
+        uses: actions/cache/restore@v4
         with:
-          path: |-
-            target/sccache
-            target/*/.*
-            target/*/build
-            target/*/deps
-          key: android2-${{ matrix.target }}-${{ matrix.variant }}-${{ hashFiles('Cargo.lock', 'build.rs', 'git_submodule_status.txt') }}
-          restore-keys: android2-${{ matrix.target }}-${{ matrix.variant }}-
+          path: target/sccache
+          key: android3-${{ matrix.target }}-${{ matrix.variant }}-${{ github.run_id }}
+          restore-keys: android3-${{ matrix.target }}-${{ matrix.variant }}-
 
       - name: Install and start sccache
+        if: env.SKIP_BUILD != 'true'
         env:
           SCCACHE_DIR: ${{ github.workspace }}/target/sccache
           SCCACHE_CACHE_SIZE: 2G
@@ -120,6 +139,7 @@ jobs:
       # libclang for bindgen (src_binding.rs). V8 itself is compiled with
       # Chromium's clang, which build.rs downloads.
       - name: Install Clang
+        if: env.SKIP_BUILD != 'true'
         run: |
           echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" | sudo dd of=/etc/apt/sources.list.d/llvm-toolchain-jammy-21.list
           curl https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo dd of=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg
@@ -129,6 +149,7 @@ jobs:
           echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> $GITHUB_ENV
 
       - name: Build
+        if: env.SKIP_BUILD != 'true'
         env:
           SCCACHE_DIR: ${{ github.workspace }}/target/sccache
           SCCACHE_IDLE_TIMEOUT: 0
@@ -137,26 +158,35 @@ jobs:
           cargo build -vv --locked --release --lib --target ${{ matrix.target }} ${{ matrix.cargo_features }} 2>&1 | tee build.log
           grep -o 'use_custom_libcxx=[a-z]*' build.log | sort | uniq -c || true
 
+      - name: Save sccache cache
+        if: always() && env.SKIP_BUILD != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/sccache
+          key: android3-${{ matrix.target }}-${{ matrix.variant }}-${{ github.run_id }}
+
       # Surface the tail of the build log as an annotation, which is readable
       # through the public checks API without downloading the full log.
       - name: Annotate build failure
-        if: failure()
+        if: failure() && env.SKIP_BUILD != 'true'
         run: |
           python3 tools/annotate_log.py build.log
 
       - name: Disk usage
-        if: always()
+        if: always() && env.SKIP_BUILD != 'true'
         run: |
           df -h /
           sccache --show-stats || true
 
       - name: Prepare binary publish
+        if: env.SKIP_BUILD != 'true'
         run: |
           gzip -9c target/${{ matrix.target }}/release/gn_out/obj/${{ env.LIB_NAME }}.${{ env.LIB_EXT }} > target/${{ env.LIB_NAME }}_release_${{ matrix.target }}.${{ env.LIB_EXT }}.gz
           cp target/${{ matrix.target }}/release/gn_out/src_binding.rs target/src_binding_release_${{ matrix.target }}.rs
           ls -l target/*.gz target/src_binding_*.rs
 
       - name: Upload CI artifacts
+        if: env.SKIP_BUILD != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rusty_v8_release_${{ matrix.target }}_${{ matrix.variant }}
@@ -165,7 +195,7 @@ jobs:
             target/src_binding_release_${{ matrix.target }}.rs
 
       - name: Binary publish
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && env.SKIP_BUILD != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ matrix.release_tag }}
