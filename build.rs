@@ -1983,6 +1983,14 @@ fn find_compatible_system_clang() -> Option<PathBuf> {
 fn clang_download() -> PathBuf {
   let clang_base_path = build_dir().join("clang");
   println!("clang_base_path (downloaded) {}", clang_base_path.display());
+  // update.py only fetches the Android compiler-rt runtimes
+  // (libclang_rt.builtins-*-android.a) when the .gclient next to the checkout
+  // lists android in target_os, as a Chromium checkout for Android would.
+  if env::var("CARGO_CFG_TARGET_OS").unwrap() == "android"
+    && !Path::new(".gclient").exists()
+  {
+    fs::write(".gclient", "target_os = ['android']\n").unwrap();
+  }
   assert!(
     Command::new(python())
       .arg("./tools/clang/scripts/update.py")
